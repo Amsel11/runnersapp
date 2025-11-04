@@ -140,7 +140,6 @@
     const BASE_OPTIONS = {
       preference: 'recommended',
       options: {
-        profile_params: { weightings: { green: 1.0, quiet: 1.0 } },
         avoid_features: ['fords','ferries','steps']
       }
     };
@@ -205,7 +204,7 @@
       throw new Error('No loop found');
     }
 
-    function showRoute(geojson){(geojson){
+    function showRoute(geojson){
       routeLayer.clearLayers();
       routeLayer.addData(geojson);
       try {
