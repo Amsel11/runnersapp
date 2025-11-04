@@ -1,0 +1,173 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>RunnersApp – quick loop generator</title>
+  <link
+    rel="stylesheet"
+    href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css"
+    integrity="sha256-p4NxAoJBhIIN+hmNHrzRCf9tD/miZyoHS5obTRR9BMY="
+    crossorigin=""
+  />
+  <style>
+    html, body { height: 100%; margin: 0; font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif; }
+    #app { display: grid; grid-template-rows: auto 1fr; height: 100%; }
+    header { padding: 10px 12px; display: flex; gap: 12px; align-items: center; flex-wrap: wrap; box-shadow: 0 1px 8px rgba(0,0,0,.08); z-index: 500; }
+    header h1 { font-size: 18px; margin: 0 8px 0 0; }
+    .controls { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+    .controls button { padding: 8px 12px; border: 1px solid #ddd; border-radius: 999px; background: #fff; cursor: pointer; }
+    .controls button.primary { background: #111827; color: #fff; border-color: #111827; }
+    .controls input[type="number"]{ width: 6rem; padding: 6px 8px; border: 1px solid #ddd; border-radius: 8px; }
+    .controls label { font-size: 14px; color: #374151; }
+    #map { height: 100%; }
+    .pill { padding: 6px 10px; background: rgba(255,255,255,.9); border: 1px solid #e5e7eb; border-radius: 10px; font-size: 13px; }
+    .toast { position: absolute; top: 12px; right: 12px; }
+    .legend { position: absolute; bottom: 12px; left: 12px; }
+    .hint { color: #6b7280; font-size: 12px; }
+  </style>
+</head>
+<body>
+  <div id="app">
+    <header>
+      <h1>RunnersApp</h1>
+      <div class="controls">
+        <button id="locate" class="primary">📍 Use my location</button>
+        <label>Distance (km)
+          <input id="distanceKm" type="number" min="1" step="0.5" value="5" />
+        </label>
+        <button id="run5">5k</button>
+        <button id="run10">10k</button>
+        <button id="makeRoute">Generate loop</button>
+        <span class="hint">Tip: site must be served over HTTPS for geolocation.</span>
+      </div>
+    </header>
+    <div id="map"></div>
+    <div class="toast pill" id="toast" style="display:none"></div>
+    <div class="legend pill" id="legend" style="display:none"></div>
+  </div>
+
+  <script
+    src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"
+    integrity="sha256-20nQCchB9co0qIjJZRGuk2/Z9VM+kNiyxNV1lvTlZBo="
+    crossorigin=""
+  ></script>
+  <script>
+    // ======= CONFIG =======
+    const ORS_API_KEY = "eyJvcmciOiI1YjNjZTM1OTc4NTExMTAwMDFjZjYyNDgiLCJpZCI6IjkyNjcwZmMyYTgwYTQ4MjRiZTMzOGJhN2EyNjFkYmRjIiwiaCI6Im11cm11cjY0In0="; // TODO: put your OpenRouteService key here. For production, proxy this.
+
+    // ======= MAP SETUP =======
+    const map = L.map('map');
+    const osm = L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
+      maxZoom: 19,
+      attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OSM</a> contributors'
+    }).addTo(map);
+
+    let startMarker = null;
+    let routeLayer = L.geoJSON(null, {
+      style: { weight: 5 }
+    }).addTo(map);
+
+    function toast(msg, ms=2500){
+      const t = document.getElementById('toast');
+      t.textContent = msg; t.style.display = 'block';
+      setTimeout(()=> t.style.display='none', ms);
+    }
+
+    function setLegend(html){
+      const l = document.getElementById('legend');
+      l.innerHTML = html; l.style.display = 'block';
+    }
+
+    function meters(km){ return Math.round(km * 1000); }
+
+    function setStart(latlng){
+      if(startMarker){ startMarker.setLatLng(latlng); }
+      else { startMarker = L.marker(latlng, { draggable:true }).addTo(map); }
+      startMarker.bindPopup('Start').openPopup();
+      startMarker.on('dragend', ()=> { /* let users adjust start */ });
+      map.setView(latlng, 15);
+    }
+
+    // ======= GEOLOCATION =======
+    document.getElementById('locate').addEventListener('click', () => {
+      if(!('geolocation' in navigator)) { toast('Geolocation not supported'); return; }
+      navigator.geolocation.getCurrentPosition((pos)=>{
+        const { latitude, longitude } = pos.coords;
+        setStart([latitude, longitude]);
+      }, (err)=>{
+        toast('Location error: ' + err.message);
+      }, { enableHighAccuracy: true, timeout: 10000 });
+    });
+
+    // Quick distance buttons
+    document.getElementById('run5').onclick = ()=>{ document.getElementById('distanceKm').value = 5; };
+    document.getElementById('run10').onclick = ()=>{ document.getElementById('distanceKm').value = 10; };
+
+    // ======= ROUTE GENERATION (OpenRouteService round_trip) =======
+    async function generateRoundTrip(startLatLng, targetKm){
+      const url = 'https://api.openrouteservice.org/v2/directions/foot-walking/geojson';
+      const body = {
+        coordinates: [[startLatLng[1], startLatLng[0]]], // [lon, lat]
+        units: 'm',
+        // preference can be 'recommended' or 'shortest'; recommended tends to be nicer
+        preference: 'recommended',
+        options: {
+          // Round trip generator: simple, fast MVP
+          'round_trip': { length: meters(targetKm), points: 5, seed: Math.floor(Math.random()*10000) },
+          // Lightly avoid major roads; ORS will still use them if required
+          'avoid_features': ['highways','ferries','tollways']
+        }
+      };
+
+      const res = await fetch(url, {
+        method: 'POST',
+        headers: {
+          'Authorization': ORS_API_KEY,
+          'Content-Type': 'application/json'
+        },
+        body: JSON.stringify(body)
+      });
+
+      if(!res.ok){
+        const text = await res.text();
+        throw new Error(text || ('HTTP ' + res.status));
+      }
+      return res.json();
+    }
+
+    function showRoute(geojson){
+      routeLayer.clearLayers();
+      routeLayer.addData(geojson);
+      // compute summary
+      try {
+        const feat = geojson.features[0];
+        const seg = feat.properties.segments?.[0];
+        const distKm = (seg.distance/1000).toFixed(2);
+        const durMin = Math.round(seg.duration/60);
+        setLegend(`<b>Loop</b><br>Distance: ${distKm} km<br>Est. time: ${durMin} min`);
+        // Fit map
+        const b = routeLayer.getBounds();
+        if(b.isValid()) map.fitBounds(b, { padding:[30,30] });
+      } catch(e){ /* ignore */ }
+    }
+
+    document.getElementById('makeRoute').addEventListener('click', async ()=>{
+      const km = parseFloat(document.getElementById('distanceKm').value || '5');
+      if(!startMarker){ toast('Pick a start: click 📍 Use my location'); return; }
+      toast('Building a pretty-ish loop…');
+      try{
+        const geo = await generateRoundTrip(startMarker.getLatLng(), km);
+        showRoute(geo);
+        toast('Route ready! Drag the start pin & click again to try a different loop.');
+      } catch(err){
+        console.error(err);
+        toast('Routing failed. Check API key / network / try smaller distance.');
+      }
+    });
+
+    // Default view (Amsterdam) so there is a map before locating
+    map.setView([52.3702, 4.8952], 12);
+  </script>
+</body>
+</html>
