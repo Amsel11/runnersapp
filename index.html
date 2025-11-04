@@ -19,6 +19,7 @@
     .controls button { padding: 8px 12px; border: 1px solid #ddd; border-radius: 999px; background: #fff; cursor: pointer; }
     .controls button.primary { background: #111827; color: #fff; border-color: #111827; }
     .controls input[type="number"]{ width: 6rem; padding: 6px 8px; border: 1px solid #ddd; border-radius: 8px; }
+    .controls input[type="text"]{ width: 18rem; padding: 6px 8px; border: 1px solid #ddd; border-radius: 8px; }
     .controls label { font-size: 14px; color: #374151; }
     #map { height: 100%; }
     .pill { padding: 6px 10px; background: rgba(255,255,255,.9); border: 1px solid #e5e7eb; border-radius: 10px; font-size: 13px; }
@@ -39,7 +40,8 @@
         <button id="run5">5k</button>
         <button id="run10">10k</button>
         <button id="makeRoute">Generate loop</button>
-        <span class="hint">Tip: site must be served over HTTPS for geolocation.</span>
+        <input id="addr" type="text" placeholder="Type an address (Enter)" />
+        <span class="hint">Tip: use HTTPS for geolocation. Click map to drop start pin.</span>
       </div>
     </header>
     <div id="map"></div>
@@ -54,7 +56,7 @@
   ></script>
   <script>
     // ======= CONFIG =======
-    const ORS_API_KEY = "eyJvcmciOiI1YjNjZTM1OTc4NTExMTAwMDFjZjYyNDgiLCJpZCI6IjkyNjcwZmMyYTgwYTQ4MjRiZTMzOGJhN2EyNjFkYmRjIiwiaCI6Im11cm11cjY0In0="; // TODO: put your OpenRouteService key here. For production, proxy this.
+    const ORS_API_KEY = "eyJvcmciOiI1YjNjZTM1OTc4NTExMTAwMDFjZjYyNDgiLCJpZCI6IjkyNjcwZmMyYTgwYTQ4MjRiZTMzOGJhN2EyNjFkYmRjIiwiaCI6Im11cm11cjY0In0="; // For production, proxy this key.
 
     // ======= MAP SETUP =======
     const map = L.map('map');
@@ -64,9 +66,7 @@
     }).addTo(map);
 
     let startMarker = null;
-    let routeLayer = L.geoJSON(null, {
-      style: { weight: 5 }
-    }).addTo(map);
+    let routeLayer = L.geoJSON(null, { style: { weight: 5 } }).addTo(map);
 
     function toast(msg, ms=2500){
       const t = document.getElementById('toast');
@@ -85,9 +85,12 @@
       if(startMarker){ startMarker.setLatLng(latlng); }
       else { startMarker = L.marker(latlng, { draggable:true }).addTo(map); }
       startMarker.bindPopup('Start').openPopup();
-      startMarker.on('dragend', ()=> { /* let users adjust start */ });
+      startMarker.on('dragend', ()=> { /* users can adjust start */ });
       map.setView(latlng, 15);
     }
+
+    // Allow clicking anywhere to set start
+    map.on('click', (e)=> setStart(e.latlng));
 
     // ======= GEOLOCATION =======
     document.getElementById('locate').addEventListener('click', () => {
@@ -100,6 +103,21 @@
       }, { enableHighAccuracy: true, timeout: 10000 });
     });
 
+    // ======= ADDRESS SEARCH (Nominatim) =======
+    const addrInput = document.getElementById('addr');
+    addrInput.addEventListener('keydown', async (e)=>{
+      if(e.key !== 'Enter') return;
+      const q = addrInput.value.trim();
+      if(!q) return;
+      try{
+        const res = await fetch(`https://nominatim.openstreetmap.org/search?format=json&q=${encodeURIComponent(q)}`);
+        const data = await res.json();
+        if(!data.length){ toast('No results'); return; }
+        const best = data[0];
+        setStart([parseFloat(best.lat), parseFloat(best.lon)]);
+      }catch(err){ toast('Search failed'); }
+    });
+
     // Quick distance buttons
     document.getElementById('run5').onclick = ()=>{ document.getElementById('distanceKm').value = 5; };
     document.getElementById('run10').onclick = ()=>{ document.getElementById('distanceKm').value = 10; };
@@ -110,13 +128,16 @@
       const body = {
         coordinates: [[startLatLng[1], startLatLng[0]]], // [lon, lat]
         units: 'm',
-        // preference can be 'recommended' or 'shortest'; recommended tends to be nicer
         preference: 'recommended',
         options: {
           // Round trip generator: simple, fast MVP
-          'round_trip': { length: meters(targetKm), points: 5, seed: Math.floor(Math.random()*10000) },
-          // Lightly avoid major roads; ORS will still use them if required
-          'avoid_features': ['highways','ferries','tollways']
+          'round_trip': { length: meters(targetKm), points: 6, seed: Math.floor(Math.random()*10000) },
+          // Scenic/quiet bias
+          'profile_params': {
+            'weightings': { 'green': { 'factor': 1.0 }, 'quiet': { 'factor': 1.0 } }
+          },
+          // Foot-supported avoids
+          'avoid_features': ['fords','ferries','steps']
         }
       };
 
@@ -139,14 +160,12 @@
     function showRoute(geojson){
       routeLayer.clearLayers();
       routeLayer.addData(geojson);
-      // compute summary
       try {
         const feat = geojson.features[0];
         const seg = feat.properties.segments?.[0];
         const distKm = (seg.distance/1000).toFixed(2);
         const durMin = Math.round(seg.duration/60);
         setLegend(`<b>Loop</b><br>Distance: ${distKm} km<br>Est. time: ${durMin} min`);
-        // Fit map
         const b = routeLayer.getBounds();
         if(b.isValid()) map.fitBounds(b, { padding:[30,30] });
       } catch(e){ /* ignore */ }
@@ -154,19 +173,29 @@
 
     document.getElementById('makeRoute').addEventListener('click', async ()=>{
       const km = parseFloat(document.getElementById('distanceKm').value || '5');
-      if(!startMarker){ toast('Pick a start: click 📍 Use my location'); return; }
+      if(!startMarker){ toast('Pick a start: 📍 Use my location, click the map, or type an address'); return; }
       toast('Building a pretty-ish loop…');
-      try{
-        const geo = await generateRoundTrip(startMarker.getLatLng(), km);
-        showRoute(geo);
-        toast('Route ready! Drag the start pin & click again to try a different loop.');
-      } catch(err){
-        console.error(err);
-        toast('Routing failed. Check API key / network / try smaller distance.');
+      let attempt = 0, geo = null, errSeen = null;
+      const base = startMarker.getLatLng();
+      while(attempt < 3 && !geo){
+        try{
+          const adjust = attempt === 0 ? 1.0 : (attempt === 1 ? 0.9 : 0.8);
+          const tmp = await generateRoundTrip(base, km * adjust);
+          geo = tmp;
+        } catch(err){
+          errSeen = err; attempt++;
+        }
       }
+      if(!geo){
+        console.error(errSeen);
+        toast('Routing failed (server error). Try a different distance or move the start.');
+        return;
+      }
+      showRoute(geo);
+      toast('Route ready! Drag the start pin, click the map, or change km to try a different loop.');
     });
 
-    // Default view (Amsterdam) so there is a map before locating
+    // Default view (Amsterdam)
     map.setView([52.3702, 4.8952], 12);
   </script>
 </body>
