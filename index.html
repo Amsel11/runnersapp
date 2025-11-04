@@ -122,42 +122,90 @@
     document.getElementById('run5').onclick = ()=>{ document.getElementById('distanceKm').value = 5; };
     document.getElementById('run10').onclick = ()=>{ document.getElementById('distanceKm').value = 10; };
 
-    // ======= ROUTE GENERATION (OpenRouteService round_trip) =======
-    async function generateRoundTrip(startLatLng, targetKm){
-      const url = 'https://api.openrouteservice.org/v2/directions/foot-walking/geojson';
-      const body = {
-        coordinates: [[startLatLng[1], startLatLng[0]]], // [lon, lat]
-        units: 'm',
-        preference: 'recommended',
-        options: {
-          // Round trip generator: simple, fast MVP
-          'round_trip': { length: meters(targetKm), points: 6, seed: Math.floor(Math.random()*10000) },
-          // Scenic/quiet bias
-          'profile_params': {
-            'weightings': { 'green': { 'factor': 1.0 }, 'quiet': { 'factor': 1.0 } }
-          },
-          // Foot-supported avoids
-          'avoid_features': ['fords','ferries','steps']
-        }
-      };
+    // ======= ROUTE GENERATION (OpenRouteService) =======
+    function toRad(d){ return d*Math.PI/180; }
+    function toDeg(r){ return r*180/Math.PI; }
+    function destPoint(lat, lon, distance_m, bearing_deg){
+      // fast equirectangular-ish step (good enough for short running distances)
+      const Rm = 111320; // meters per degree latitude
+      const bearing = toRad(bearing_deg);
+      const dx = Math.cos(bearing) * distance_m;
+      const dy = Math.sin(bearing) * distance_m;
+      const newLat = lat + (dy / Rm);
+      const newLon = lon + (dx / (Rm * Math.cos(toRad(lat))));
+      return [newLat, newLon];
+    }
 
-      const res = await fetch(url, {
+    const ORS_URL = 'https://api.openrouteservice.org/v2/directions/foot-walking/geojson';
+    const BASE_OPTIONS = {
+      preference: 'recommended',
+      options: {
+        profile_params: { weightings: { green: 1.0, quiet: 1.0 } },
+        avoid_features: ['fords','ferries','steps']
+      }
+    };
+
+    async function orsPost(body){
+      const res = await fetch(ORS_URL, {
         method: 'POST',
-        headers: {
-          'Authorization': ORS_API_KEY,
-          'Content-Type': 'application/json'
-        },
+        headers: { 'Authorization': ORS_API_KEY, 'Content-Type': 'application/json' },
         body: JSON.stringify(body)
       });
-
-      if(!res.ok){
-        const text = await res.text();
-        throw new Error(text || ('HTTP ' + res.status));
-      }
+      if(!res.ok){ throw new Error(await res.text() || ('HTTP '+res.status)); }
       return res.json();
     }
 
-    function showRoute(geojson){
+    async function tryRoundTrip(startLatLng, targetKm){
+      const body = {
+        coordinates: [[startLatLng[1], startLatLng[0]]],
+        units: 'm',
+        ...BASE_OPTIONS,
+        options: { ...BASE_OPTIONS.options, round_trip: { length: meters(targetKm), points: 6, seed: Math.floor(Math.random()*10000) } }
+      };
+      return orsPost(body);
+    }
+
+    async function routeVia(startLatLng, viaLatLng){
+      const body = {
+        coordinates: [
+          [startLatLng[1], startLatLng[0]],
+          [viaLatLng[1], viaLatLng[0]],
+          [startLatLng[1], startLatLng[0]]
+        ],
+        units: 'm',
+        ...BASE_OPTIONS
+      };
+      return orsPost(body);
+    }
+
+    async function generateLoop(startLatLng, targetKm){
+      // 1) Try built-in round_trip up to 2 times
+      for(let i=0;i<2;i++){
+        try{ return await tryRoundTrip(startLatLng, targetKm); } catch(e){ /* continue */ }
+      }
+      // 2) Fallback: A -> VIA -> A with bearings
+      const bearings = [0,60,120,180,240,300].map(b=> b + Math.floor(Math.random()*30-15));
+      const half = meters(targetKm*0.45); // aim a bit under half, path will curve
+      const [lat,lon] = [startLatLng[0], startLatLng[1]];
+      let best = null; let bestDiff = Infinity;
+      for(const br of bearings){
+        const via = destPoint(lat, lon, half, br);
+        try{
+          const geo = await routeVia(startLatLng, via);
+          const seg = geo.features?.[0]?.properties?.segments?.[0];
+          const dist = seg?.distance || Infinity;
+          const diff = Math.abs(dist - meters(targetKm));
+          if(diff < bestDiff){ best = geo; bestDiff = diff; }
+          if(dist > 0 && Math.abs(dist - meters(targetKm)) <= meters(targetKm*0.25)){
+            return geo;
+          }
+        } catch(e){ /* try next bearing */ }
+      }
+      if(best) return best; // at least give something
+      throw new Error('No loop found');
+    }
+
+    function showRoute(geojson){(geojson){
       routeLayer.clearLayers();
       routeLayer.addData(geojson);
       try {
@@ -174,23 +222,11 @@
     document.getElementById('makeRoute').addEventListener('click', async ()=>{
       const km = parseFloat(document.getElementById('distanceKm').value || '5');
       if(!startMarker){ toast('Pick a start: 📍 Use my location, click the map, or type an address'); return; }
-      toast('Building a pretty-ish loop…');
-      let attempt = 0, geo = null, errSeen = null;
-      const base = startMarker.getLatLng();
-      while(attempt < 3 && !geo){
-        try{
-          const adjust = attempt === 0 ? 1.0 : (attempt === 1 ? 0.9 : 0.8);
-          const tmp = await generateRoundTrip(base, km * adjust);
-          geo = tmp;
-        } catch(err){
-          errSeen = err; attempt++;
-        }
-      }
-      if(!geo){
-        console.error(errSeen);
-        toast('Routing failed (server error). Try a different distance or move the start.');
-        return;
-      }
+      toast('Building a loop…');
+      let geo = null, errSeen = null;
+      try { geo = await generateLoop(startMarker.getLatLng(), km); }
+      catch(e){ errSeen = e; }
+      if(!geo){ console.error(errSeen); toast('Routing failed. Try a different distance or move the start.'); return; }
       showRoute(geo);
       toast('Route ready! Drag the start pin, click the map, or change km to try a different loop.');
     });
